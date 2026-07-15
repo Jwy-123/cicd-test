@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>CI/CD Test</title>
+  </head>
+  <body>
+    <h1>CI/CD 배포 테스트</h1>
+    <p id="result">백엔드 연결 확인 중...</p>
+    <script>
+      fetch('/api/message')
+        .then((response) => {
+          if (!response.ok) throw new Error('request failed');
+          return response.json();
+        })
+        .then((data) => { document.querySelector('#result').textContent = data.message; })
+        .catch(() => { document.querySelector('#result').textContent = '백엔드 연결 실패'; });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,114 @@
+name: Docker CI/CD Test
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+      - name: Test backend
+        working-directory: backend
+        run: npm test
+
+  build-and-push:
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      be_image: ${{ steps.names.outputs.be_image }}
+      fe_image: ${{ steps.names.outputs.fe_image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: names
+        name: Create immutable image names
+        shell: bash
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repository="${GITHUB_REPOSITORY#*/}"
+          repository="${repository,,}"
+          echo "be_image=${REGISTRY}/${owner}/${repository}-community-be:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "fe_image=${REGISTRY}/${owner}/${repository}-community-fe:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "be_latest=${REGISTRY}/${owner}/${repository}-community-be:latest" >> "$GITHUB_OUTPUT"
+          echo "fe_latest=${REGISTRY}/${owner}/${repository}-community-fe:latest" >> "$GITHUB_OUTPUT"
+      - name: Build and push backend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ${{ steps.names.outputs.be_image }}
+            ${{ steps.names.outputs.be_latest }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+      - name: Build and push frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ${{ steps.names.outputs.fe_image }}
+            ${{ steps.names.outputs.fe_latest }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY_B64: ${{ secrets.SSH_PRIVATE_KEY_B64 }}
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s' "$SSH_PRIVATE_KEY_B64" | base64 --decode > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keygen -y -f ~/.ssh/id_rsa > /dev/null
+          ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+      - name: Deploy commit images to EC2
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          BE_IMAGE: ${{ needs.build-and-push.outputs.be_image }}
+          FE_IMAGE: ${{ needs.build-and-push.outputs.fe_image }}
+        run: |
+          ssh -i ~/.ssh/id_rsa "$SERVER_USER@$SERVER_HOST" \
+            "cd /home/ubuntu/cicd-test && \
+             git fetch origin main && git switch main && git pull --ff-only origin main && \
+             sudo BE_IMAGE='$BE_IMAGE' FE_IMAGE='$FE_IMAGE' docker compose config -q && \
+             sudo BE_IMAGE='$BE_IMAGE' FE_IMAGE='$FE_IMAGE' docker compose pull community-be community-fe && \
+             sudo BE_IMAGE='$BE_IMAGE' FE_IMAGE='$FE_IMAGE' docker compose up -d --wait --wait-timeout 120 && \
+             curl -fsS http://127.0.0.1/health"
